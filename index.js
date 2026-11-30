@@ -61,11 +61,17 @@ let panelVisible = false;
 let isGenerating = false;
 
 // ── Settings Management ───────────────────────────────
+/** 기본값 채우기를 마친 설정 객체 (같은 객체면 다시 검사하지 않음) */
+let settingsChecked = null;
+
 function getSettings() {
     if (!extension_settings[MODULE_NAME]) {
         extension_settings[MODULE_NAME] = JSON.parse(JSON.stringify(defaultSettings));
     }
     const s = extension_settings[MODULE_NAME];
+    if (s === settingsChecked) return s;
+    settingsChecked = s;
+    wiExclusionIndex = null;
     for (const key of Object.keys(defaultSettings)) {
         if (s[key] === undefined || s[key] === null) {
             // Deep clone arrays/objects so they aren't shared with defaults
@@ -164,10 +170,12 @@ async function resolveExtensionDisplayNames(ids) {
             wanted.delete(norm);
             jobs.push(fetch(`/scripts/extensions/${folder.split('/').map(encodeURIComponent).join('/')}/manifest.json`)
                 .then(r => (r.ok ? r.json() : null))
-                .then(m => { if (m?.display_name) extensionDisplayNames.set(norm, String(m.display_name)); })
-                .catch(() => { }));
+                .then(m => { extensionDisplayNames.set(norm, m?.display_name ? String(m.display_name) : ''); })
+                .catch(() => { extensionDisplayNames.set(norm, ''); }));
         }
         await Promise.all(jobs);
+        // 폴더를 못 찾은 ID 도 기록해 두어 새로고침할 때마다 다시 찾지 않는다
+        for (const n of wanted) extensionDisplayNames.set(n, '');
     } catch (e) {
         console.debug('[ST-ghostwrite] Could not resolve extension names', e);
     }
@@ -179,7 +187,8 @@ async function resolveExtensionDisplayNames(ids) {
  */
 function collectPromptCandidates() {
     const s = getSettings();
-    const runtimeKeys = Object.keys(getContext().extensionPrompts || {});
+    const prompts = getContext().extensionPrompts || {};
+    const runtimeKeys = Object.keys(prompts);
     const items = new Map();
     const add = (id, detected) => {
         if (!id || isHiddenPromptKey(id)) return;
@@ -192,7 +201,7 @@ function collectPromptCandidates() {
     };
 
     for (const b of BUILTIN_PROMPTS) {
-        add(b.id, runtimeKeys.some(k => promptIdMatchesKey(b.id, k) && getContext().extensionPrompts[k]?.value));
+        add(b.id, runtimeKeys.some(k => promptIdMatchesKey(b.id, k) && prompts[k]?.value));
     }
     for (const key of runtimeKeys) {
         if (BUILTIN_PROMPTS.some(b => promptIdMatchesKey(b.id, key))) continue;
@@ -283,18 +292,46 @@ function normalizeExcludedWIEntries(entries) {
     return result;
 }
 
+/**
+ * 제외 목록 조회용 색인. 항목마다 배열을 훑지 않도록 Set 으로 만들어 두고,
+ * 제외 목록이 바뀔 때(invalidateWIExclusionIndex) 다시 만든다.
+ * @type {{books: Set<string>, entries: Set<string>, perBook: Map<string, number>} | null}
+ */
+let wiExclusionIndex = null;
+
+function invalidateWIExclusionIndex() {
+    wiExclusionIndex = null;
+}
+
+function getWIExclusionIndex() {
+    if (wiExclusionIndex) return wiExclusionIndex;
+    const s = getSettings();
+    const books = new Set((s.excludedWIBooks || []).map(String));
+    const entries = new Set();
+    const perBook = new Map();
+    for (const e of s.excludedWIEntries || []) {
+        const key = normalizeWIEntryKey(e?.world, Number(e?.uid));
+        if (entries.has(key)) continue;
+        entries.add(key);
+        perBook.set(String(e.world), (perBook.get(String(e.world)) || 0) + 1);
+    }
+    wiExclusionIndex = { books, entries, perBook };
+    return wiExclusionIndex;
+}
+
 function isWIBookExcluded(book) {
-    return (getSettings().excludedWIBooks || []).includes(book);
+    return getWIExclusionIndex().books.has(String(book));
 }
 
 function isWIEntryExcluded(book, uid) {
-    return (getSettings().excludedWIEntries || []).some(e => e.world === book && Number(e.uid) === Number(uid));
+    return getWIExclusionIndex().entries.has(normalizeWIEntryKey(book, Number(uid)));
 }
 
 function setWIBookExcluded(book, excluded) {
     const s = getSettings();
     s.excludedWIBooks = (s.excludedWIBooks || []).filter(b => b !== book);
     if (excluded) s.excludedWIBooks.push(book);
+    invalidateWIExclusionIndex();
     saveSettings();
 }
 
@@ -303,6 +340,7 @@ function setWIEntryExcluded(book, uid, excluded) {
     uid = Number(uid);
     s.excludedWIEntries = (s.excludedWIEntries || []).filter(e => !(e.world === book && Number(e.uid) === uid));
     if (excluded) s.excludedWIEntries.push({ world: book, uid });
+    invalidateWIExclusionIndex();
     saveSettings();
 }
 
@@ -336,6 +374,7 @@ function migrateExclusions(s) {
     s.excludedExtensions = ext;
     s.excludedWIBooks = Array.from(new Set((s.excludedWIBooks || []).map(b => String(b || '').trim()).filter(Boolean)));
     s.excludedWIEntries = normalizeExcludedWIEntries(s.excludedWIEntries);
+    invalidateWIExclusionIndex();
 }
 
 function shouldExcludeWIEntry(entry, excludedBooks, excludedEntryKeys) {
@@ -694,7 +733,10 @@ async function doGhostwrite() {
         updateGenerateButton();
 
         // 생성 중에 미뤄 둔 월드인포 목록 갱신
-        if (wiState.stale) refreshWIListIfVisible();
+        if (wiState.stale) {
+            wiState.stale = false;
+            refreshWIListIfVisible();
+        }
     }
 }
 
@@ -1124,8 +1166,8 @@ function createSettingsUI() {
     updateApiModeUI();
     populateConnectionProfiles();
     renderTemplateSelect();
-    populateExcludedExtensionsList();
     updateSectionMeta();
+    observeLazySections();
 }
 
 // ── Section summaries (헤더 오른쪽 한 줄 요약) ──
@@ -1142,10 +1184,12 @@ function isTemplateDirty() {
     return !!active && s.templatePresets?.[active] !== undefined && s.templatePresets[active] !== s.instructionTemplate;
 }
 
-function updateSectionMeta() {
+/** @param {string[]} [only] 갱신할 섹션 (생략하면 전부) */
+function updateSectionMeta(only) {
     const s = getSettings();
+    const want = id => !only || only.includes(id);
 
-    if (s.useMainApi) {
+    if (!want('model')) { /* skip */ } else if (s.useMainApi) {
         setSectionMeta('model', '메인 API');
     } else {
         const profile = getConnectionProfiles().find(p => p.id === s.connectionProfile);
@@ -1153,23 +1197,25 @@ function updateSectionMeta() {
     }
 
     const active = s.activeTemplatePreset;
-    if (active && s.templatePresets?.[active] !== undefined) {
+    if (!want('template')) { /* skip */ } else if (active && s.templatePresets?.[active] !== undefined) {
         setSectionMeta('template', active + (isTemplateDirty() ? ' (수정됨)' : ''));
     } else {
         setSectionMeta('template', '사용자 지정');
     }
 
-    if (s.prefillEnabled) {
+    if (!want('prefill')) { /* skip */ } else if (s.prefillEnabled) {
         const empty = !String(s.prefillPrompt || '').trim();
         setSectionMeta('prefill', empty ? '켜짐 · 내용 없음' : `켜짐 · Depth ${Math.max(0, parseInt(s.prefillDepth, 10) || 0)}`, empty);
     } else {
         setSectionMeta('prefill', '꺼짐');
     }
 
-    const promptCount = (s.excludedExtensions || []).length;
-    setSectionMeta('prompts', promptCount ? `${promptCount}개 제외` : '');
+    if (want('prompts')) {
+        const promptCount = (s.excludedExtensions || []).length;
+        setSectionMeta('prompts', promptCount ? `${promptCount}개 제외` : '');
+    }
 
-    if (wiState.loaded) {
+    if (!want('wi')) { /* skip */ } else if (wiState.loaded) {
         const n = countCurrentWIExcluded();
         setSectionMeta('wi', n ? `${n}개 제외` : '');
     } else {
@@ -1262,7 +1308,7 @@ function updateTemplateStatus() {
             ? `<i class="fa-solid fa-circle-exclamation"></i> 프리셋 "${escapeHtml(getSettings().activeTemplatePreset)}"에 저장하지 않은 변경이 있어요. 지금 내용은 대필에 바로 적용됩니다.`
             : '';
     }
-    updateSectionMeta();
+    updateSectionMeta(['template']);
 }
 
 function setTemplateText(text) {
@@ -1460,15 +1506,55 @@ function getOtherChatExclusions() {
     };
 }
 
-function refreshWIListIfVisible() {
-    if (isSectionOpen('wi') && document.querySelector('#gw_wi_exclusion_list')) {
-        loadWIEntries();
-    } else {
-        // 접혀 있으면 다음에 펼칠 때 불러온다
-        wiState.loaded = false;
-        wiState.stale = false;
-        updateSectionMeta();
+// ── 화면에 보일 때만 목록 갱신 ──
+// 설정 패널·섹션이 닫혀 있거나 스크롤 밖에 있으면 무거운 작업(월드인포 전체 로딩 등)을 미뤄 두고,
+// 실제로 보이게 되는 순간 한 번만 실행한다.
+const lazySections = {
+    wi: { visible: false, pending: true, run: () => loadWIEntries() },
+    prompts: { visible: false, pending: true, run: () => populateExcludedExtensionsList() },
+};
+
+function requestSectionRefresh(id) {
+    const sec = lazySections[id];
+    if (!sec) return;
+    sec.pending = true;
+    if (sec.visible) {
+        sec.pending = false;
+        sec.run();
     }
+}
+
+function observeLazySections() {
+    const bodies = Object.keys(lazySections)
+        .map(id => [id, document.querySelector(`#gw_settings_content .gw-sec[data-sec="${id}"] > .gw-sec-body`)])
+        .filter(([, el]) => el);
+
+    if (typeof IntersectionObserver !== 'function') {
+        // 구형 환경: 섹션이 펼쳐져 있으면 보이는 것으로 간주
+        for (const [id] of bodies) lazySections[id].visible = isSectionOpen(id);
+        for (const [id] of bodies) if (lazySections[id].visible) requestSectionRefresh(id);
+        return;
+    }
+
+    const observer = new IntersectionObserver((records) => {
+        for (const record of records) {
+            const sec = lazySections[record.target.dataset.lazy];
+            if (!sec) continue;
+            sec.visible = record.isIntersecting;
+            if (sec.visible && sec.pending) {
+                sec.pending = false;
+                sec.run();
+            }
+        }
+    });
+    for (const [id, el] of bodies) {
+        el.dataset.lazy = id;
+        observer.observe(el);
+    }
+}
+
+function refreshWIListIfVisible() {
+    requestSectionRefresh('wi');
 }
 
 async function loadWIEntries() {
@@ -1481,6 +1567,7 @@ async function loadWIEntries() {
         return;
     }
     wiState.stale = false;
+    lazySections.wi.pending = false;
 
     if (!wiState.loaded) {
         container.innerHTML = '<div class="gw-empty"><i class="fa-solid fa-spinner fa-spin"></i> 불러오는 중...</div>';
@@ -1540,6 +1627,25 @@ function updateWIBookState(bookEl) {
     }
 }
 
+/** 책 하나에 한 번에 그리는 항목 수 (나머지는 '더 보기'로) */
+const WI_ROW_LIMIT = 100;
+/** 책별로 지금 표시 대상인 항목 (검색·필터 적용 후) */
+const wiVisibleRows = new Map();
+
+function wiEntriesHtml(entries, limit = WI_ROW_LIMIT) {
+    let html = '';
+    const count = Math.min(entries.length, limit);
+    for (let i = 0; i < count; i++) {
+        const entry = entries[i];
+        const label = escapeHtml(getWIEntryLabel(entry));
+        html += `<label class="gw-row gw-wi-entry" data-uid="${escapeAttr(entry.uid)}"><input type="checkbox" /><span class="gw-row-label" title="${label}">${label}</span></label>`;
+    }
+    if (entries.length > count) {
+        html += `<button type="button" class="gw-wi-more">${entries.length - count}개 더 보기</button>`;
+    }
+    return html;
+}
+
 function renderWIList() {
     const container = document.querySelector('#gw_wi_exclusion_list');
     if (!container) return;
@@ -1557,6 +1663,7 @@ function renderWIList() {
     const onlyExcluded = wiState.filter === 'excluded';
     const scrollTop = container.scrollTop;
 
+    wiVisibleRows.clear();
     let html = '';
     for (const [book, entries] of wiState.books) {
         const bookExcluded = isWIBookExcluded(book);
@@ -1566,6 +1673,7 @@ function renderWIList() {
             return bookMatch || getWIEntryLabel(e).toLowerCase().includes(q);
         });
         if (!rows.length) continue;
+        wiVisibleRows.set(book, rows);
 
         const open = wiState.open.has(book) || !!q || onlyExcluded;
         html += `
@@ -1578,13 +1686,7 @@ function renderWIList() {
                         <input type="checkbox" class="gw-wi-book-cb" /> 전체
                     </label>
                 </div>
-                <div class="gw-wi-entries">
-                    ${rows.map(entry => `
-                        <label class="gw-row gw-wi-entry" data-uid="${escapeAttr(entry.uid)}">
-                            <input type="checkbox" />
-                            <span class="gw-row-label" title="${escapeAttr(getWIEntryLabel(entry))}">${escapeHtml(getWIEntryLabel(entry))}</span>
-                        </label>`).join('')}
-                </div>
+                <div class="gw-wi-entries"${open ? '' : ' data-lazy="1"'}>${open ? wiEntriesHtml(rows) : ''}</div>
             </div>`;
     }
 
@@ -1676,6 +1778,7 @@ async function openOtherWIPopup() {
             const entrySet = new Set(entries.map(en => normalizeWIEntryKey(en.world, en.uid)));
             s.excludedWIBooks = (s.excludedWIBooks || []).filter(b => !bookSet.has(b));
             s.excludedWIEntries = (s.excludedWIEntries || []).filter(en => !entrySet.has(normalizeWIEntryKey(en.world, en.uid)));
+            invalidateWIExclusionIndex();
             saveSettings();
             await render();
         }
@@ -1692,12 +1795,29 @@ function bindWIEvents() {
     if (!container) return;
 
     container.addEventListener('click', (e) => {
+        const more = e.target.closest('.gw-wi-more');
+        if (more) {
+            const bookEl = more.closest('.gw-wi-book');
+            const list = more.parentElement;
+            list.innerHTML = wiEntriesHtml(wiVisibleRows.get(bookEl.dataset.book) || [], Infinity);
+            updateWIBookState(bookEl);
+            return;
+        }
+
         const head = e.target.closest('.gw-wi-book-head');
         if (!head || e.target.closest('.gw-wi-book-toggle')) return;
         const bookEl = head.parentElement;
         const open = bookEl.classList.toggle('gw-open');
         if (open) wiState.open.add(bookEl.dataset.book);
         else wiState.open.delete(bookEl.dataset.book);
+
+        // 접혀 있던 책은 처음 펼칠 때 항목을 그린다 (검색·필터가 없을 때만 접힌 채로 그려짐)
+        const list = bookEl.querySelector('.gw-wi-entries[data-lazy]');
+        if (open && list) {
+            list.innerHTML = wiEntriesHtml(wiVisibleRows.get(bookEl.dataset.book) || []);
+            list.removeAttribute('data-lazy');
+            updateWIBookState(bookEl);
+        }
     });
 
     container.addEventListener('change', (e) => {
@@ -1711,12 +1831,15 @@ function bindWIEvents() {
             setWIEntryExcluded(bookEl.dataset.book, row.dataset.uid, e.target.checked);
         }
         updateWIBookState(bookEl);
-        updateSectionMeta();
+        updateSectionMeta(['wi']);
     });
 
+    // 한 글자마다 다시 그리지 않도록 잠깐 모아서 처리
+    let searchTimer = null;
     document.querySelector('#gw_wi_search')?.addEventListener('input', function () {
         wiState.query = this.value;
-        renderWIList();
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(renderWIList, 150);
     });
 
     document.querySelectorAll('#gw_wi_filter button').forEach(btn => {
@@ -1746,8 +1869,7 @@ function bindSettingsEvents() {
             const s = getSettings();
             s.openSections = { ...(s.openSections || {}), [id]: open };
             saveSettings();
-            if (open && id === 'wi' && (!wiState.loaded || wiState.stale)) loadWIEntries();
-            if (open && id === 'prompts') populateExcludedExtensionsList();
+            // 목록 갱신은 섹션이 실제로 보이게 될 때 observeLazySections 가 처리한다
         });
     });
 
@@ -1799,7 +1921,7 @@ function bindSettingsEvents() {
         if (cb.checked) s.excludedExtensions.push(id);
         cb.closest('.gw-row')?.classList.toggle('gw-excluded', cb.checked);
         saveSettings();
-        updateSectionMeta();
+        updateSectionMeta(['prompts']);
     });
 
     // ── World info ──
@@ -1876,10 +1998,13 @@ function bindSettingsEvents() {
         }
         // 채팅이 바뀌면 제외 목록도 새 채팅 기준으로 갱신
         wiState.open.clear();
+        // 이전 채팅 기준 데이터는 버린다 (보이지 않으면 다음에 보일 때 불러옴)
+        wiState.loaded = false;
+        updateSectionMeta(['wi']);
         clearTimeout(chatChangeTimer);
         chatChangeTimer = setTimeout(() => {
-            if (isSectionOpen('prompts')) populateExcludedExtensionsList();
-            refreshWIListIfVisible();
+            requestSectionRefresh('prompts');
+            requestSectionRefresh('wi');
         }, 800);
     });
 
