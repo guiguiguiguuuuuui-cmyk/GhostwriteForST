@@ -1016,7 +1016,6 @@ function createSettingsUI() {
             <input type="checkbox" id="gw_play_sound" ${s.playNotificationSound ? 'checked' : ''} />
             <span>대필 완료 시 알림음 재생</span>
         </label>
-        <div class="gw-hint">ST-Customizer가 있으면 그 커스텀 알림음을, 없으면 SillyTavern 기본 알림음을 씁니다.</div>
         <div class="gw-field">
             <div class="gw-field-row">
                 <span>히스토리 저장 개수</span>
