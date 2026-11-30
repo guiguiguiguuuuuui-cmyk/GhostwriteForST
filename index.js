@@ -44,6 +44,10 @@ const defaultSettings = {
     excludedWIEntries: [],     // [{ world: 'bookName', uid: 0 }, ...]
     // 대필 입력 내용도 월드인포 키워드 스캔에 포함
     scanInputForWI: true,
+    // 대필할 때만 넣는 어시스턴트 프리필 (Chat Completion 전용)
+    prefillEnabled: false,
+    prefillPrompt: '',
+    prefillDepth: 0,   // 0: 프롬프트 맨 끝, N: 끝에서 N번째 위치
     // Persist active draft input
     draftInput: '',
     // 설정 패널에서 펼쳐 둔 섹션
@@ -525,6 +529,32 @@ function getConnectionProfiles() {
     return Array.isArray(profiles) ? profiles : [];
 }
 
+/**
+ * 대필 생성에만 프리필(assistant 메시지)을 끼워 넣는 핸들러.
+ * 대필하는 동안만 등록되므로 일반 메시지에는 들어가지 않는다.
+ */
+function createPrefillHandler(settings, stateRef) {
+    const text = String(settings.prefillPrompt || '');
+    const depth = Math.max(0, parseInt(settings.prefillDepth, 10) || 0);
+
+    return function onPromptReady(eventData) {
+        if (!stateRef.active || !eventData || eventData.dryRun) return;
+        const messages = eventData.chat || eventData.messages;
+        if (!Array.isArray(messages)) return;
+
+        let content = text;
+        try {
+            const substitute = getContext().substituteParams;
+            if (typeof substitute === 'function') content = substitute(content);
+        } catch (_) { /* 매크로 치환 실패 시 원문 사용 */ }
+        if (!content.trim()) return;
+
+        const message = { role: 'assistant', content };
+        if (depth === 0) messages.push(message);
+        else messages.splice(Math.max(messages.length - depth, 0), 0, message);
+    };
+}
+
 async function doGhostwrite() {
     if (isGenerating) return;
 
@@ -562,6 +592,7 @@ async function doGhostwrite() {
     let restoreConnection = null;
     let wiLoadFilterHandler = null;
     let wiFilterState = null;
+    let prefillHandler = null;
     let restorePrompts = null;
     const savedInjectionFlags = new Map(); // extensionName → original enabled value
 
@@ -572,6 +603,12 @@ async function doGhostwrite() {
         wiFilterState = { active: true };
         wiLoadFilterHandler = createWILoadFilterHandler(settings, wiFilterState);
         eventSource.on(event_types.WORLDINFO_ENTRIES_LOADED, wiLoadFilterHandler);
+
+        // ── Prefill: 대필 요청에만 assistant 메시지 추가 ──
+        if (settings.prefillEnabled && String(settings.prefillPrompt || '').trim()) {
+            prefillHandler = createPrefillHandler(settings, wiFilterState);
+            eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, prefillHandler);
+        }
 
         // ── Layer 1: Hide extensionPrompts entries for the duration of generation ──
         // Handles setExtensionPrompt()-based injections, including ones that are
@@ -632,6 +669,9 @@ async function doGhostwrite() {
         if (wiFilterState) wiFilterState.active = false;
         if (wiLoadFilterHandler) {
             eventSource.removeListener(event_types.WORLDINFO_ENTRIES_LOADED, wiLoadFilterHandler);
+        }
+        if (prefillHandler) {
+            eventSource.removeListener(event_types.CHAT_COMPLETION_PROMPT_READY, prefillHandler);
         }
 
         // ── Restore original connection profile/state ──
@@ -977,6 +1017,22 @@ function createSettingsUI() {
         <textarea id="gw_instruction_template" class="text_pole gw-template" rows="6" spellcheck="false">${escapeHtml(s.instructionTemplate || DEFAULT_INSTRUCTION_TEMPLATE)}</textarea>
         <div id="gw_tpl_status" class="gw-tpl-status"></div>`;
 
+    const prefillBody = `
+        <label class="checkbox_label gw-check">
+            <input type="checkbox" id="gw_prefill_enabled" ${s.prefillEnabled ? 'checked' : ''} />
+            <span>대필할 때 프리필 사용</span>
+        </label>
+        <div class="gw-hint">
+            대필 요청에만 아래 내용을 어시스턴트 메시지로 넣습니다. 일반 메시지에는 들어가지 않아요.
+            Chat Completion API에서만 동작하며, <code>{{user}}</code> 같은 ST 매크로를 쓸 수 있습니다.
+        </div>
+        <textarea id="gw_prefill_prompt" class="text_pole gw-template" rows="5" spellcheck="false" placeholder="프리필 내용을 입력하세요">${escapeHtml(s.prefillPrompt || '')}</textarea>
+        <div class="gw-field-row">
+            <span title="0: 프롬프트 맨 끝 / N: 끝에서 N번째 위치">삽입 위치 (Depth)</span>
+            <input type="number" id="gw_prefill_depth" class="text_pole gw-num" min="0" max="100" value="${Math.max(0, parseInt(s.prefillDepth, 10) || 0)}" />
+        </div>
+        <div class="gw-hint">0이면 프롬프트 맨 끝에, N이면 끝에서 N번째 메시지 앞에 들어갑니다.</div>`;
+
     const promptsBody = `
         <div class="gw-inline gw-inline-top">
             <div class="gw-hint">
@@ -1038,6 +1094,7 @@ function createSettingsUI() {
                     </label>
                     ${sectionHtml('model', 'fa-microchip', '생성 모델', modelBody)}
                     ${sectionHtml('template', 'fa-scroll', '지시문 템플릿', templateBody)}
+                    ${sectionHtml('prefill', 'fa-quote-left', '프리필', prefillBody)}
                     ${sectionHtml('prompts', 'fa-puzzle-piece', '제외할 확장 프롬프트', promptsBody)}
                     ${sectionHtml('wi', 'fa-book-atlas', '제외할 월드인포', wiBody)}
                     ${sectionHtml('misc', 'fa-sliders', '기타', miscBody)}
@@ -1089,6 +1146,13 @@ function updateSectionMeta() {
         setSectionMeta('template', active + (isTemplateDirty() ? ' (수정됨)' : ''));
     } else {
         setSectionMeta('template', '사용자 지정');
+    }
+
+    if (s.prefillEnabled) {
+        const empty = !String(s.prefillPrompt || '').trim();
+        setSectionMeta('prefill', empty ? '켜짐 · 내용 없음' : `켜짐 · Depth ${Math.max(0, parseInt(s.prefillDepth, 10) || 0)}`, empty);
+    } else {
+        setSectionMeta('prefill', '꺼짐');
     }
 
     const promptCount = (s.excludedExtensions || []).length;
@@ -1733,6 +1797,24 @@ function bindSettingsEvents() {
         saveSettings();
     });
     bindWIEvents();
+
+    // ── Prefill ──
+    root.querySelector('#gw_prefill_enabled')?.addEventListener('change', function () {
+        getSettings().prefillEnabled = this.checked;
+        saveSettings();
+        updateSectionMeta();
+    });
+    root.querySelector('#gw_prefill_prompt')?.addEventListener('input', function () {
+        getSettings().prefillPrompt = this.value;
+        saveSettings();
+        updateSectionMeta();
+    });
+    root.querySelector('#gw_prefill_depth')?.addEventListener('input', function () {
+        const value = parseInt(this.value, 10);
+        getSettings().prefillDepth = Number.isFinite(value) ? Math.min(Math.max(value, 0), 100) : 0;
+        saveSettings();
+        updateSectionMeta();
+    });
 
     // ── Misc ──
     root.querySelector('#gw_play_sound')?.addEventListener('change', function () {

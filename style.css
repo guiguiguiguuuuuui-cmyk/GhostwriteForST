@@ -911,3 +911,9 @@
 .gw-settings .gw-chip-x:hover {
     opacity: 1;
 }
+
+.gw-settings .gw-num {
+    width: 70px;
+    flex: 0 0 auto;
+    text-align: center;
+}
