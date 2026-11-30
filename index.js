@@ -28,6 +28,8 @@ const defaultSettings = {
     connectionProfile: '',
     // 대필 완료 시 알림음 재생 여부 (ST-Customizer 연동)
     playNotificationSound: true,
+    // 메시지를 보내면 대필 칸 자동으로 닫기
+    closeOnSend: false,
     // Instruction template
     instructionTemplate: DEFAULT_INSTRUCTION_TEMPLATE,
     // Template presets { name: templateString }
@@ -507,6 +509,11 @@ function playGhostwriteNotification() {
     if (!getSettings().playNotificationSound) return;
 
     try {
+        // 실리태번은 사칭(impersonate) 생성이 끝나면 '메시지 소리' 설정에 따라 직접 알림음을 울린다.
+        // 그 경우 여기서 또 울리면 두 번 나므로 건너뛴다.
+        const pu = getContext().powerUserSettings;
+        if (pu?.play_message_sound && !(pu.play_sound_unfocused && document.hasFocus())) return;
+
         // 1. ST-Customizer가 존재하는 경우: 커스텀 사운드 및 볼륨 설정이 적용된 테스트 이벤트 트리거
         if (extension_settings?.['ST-Customizer']?.notification) {
             window.dispatchEvent(new CustomEvent('stc-notification-test'));
@@ -1071,6 +1078,10 @@ function createSettingsUI() {
         <label class="checkbox_label gw-check">
             <input type="checkbox" id="gw_play_sound" ${s.playNotificationSound ? 'checked' : ''} />
             <span>대필 완료 시 알림음 재생</span>
+        </label>
+        <label class="checkbox_label gw-check">
+            <input type="checkbox" id="gw_close_on_send" ${s.closeOnSend ? 'checked' : ''} />
+            <span>메시지를 보내면 대필 칸 닫기</span>
         </label>
         <div class="gw-field">
             <div class="gw-field-row">
@@ -1822,6 +1833,11 @@ function bindSettingsEvents() {
         saveSettings();
     });
 
+    root.querySelector('#gw_close_on_send')?.addEventListener('change', function () {
+        getSettings().closeOnSend = this.checked;
+        saveSettings();
+    });
+
     root.querySelector('#gw_max_history')?.addEventListener('input', function () {
         const s = getSettings();
         s.maxHistory = parseInt(this.value, 10) || defaultSettings.maxHistory;
@@ -1866,6 +1882,14 @@ function bindSettingsEvents() {
             refreshWIListIfVisible();
         }, 800);
     });
+
+    // 메시지 전송 시 대필 칸 닫기 (옵션)
+    const sentEvent = event_types.MESSAGE_SENT || event_types.USER_MESSAGE_RENDERED;
+    if (sentEvent) {
+        eventSource.on(sentEvent, () => {
+            if (getSettings().closeOnSend && panelVisible) togglePanel();
+        });
+    }
 
     // 월드인포 편집/전역 책 변경 시 (편집 중에는 자주 발생하므로 묶어서 처리)
     let wiUpdateTimer = null;
