@@ -137,9 +137,40 @@ function isHiddenPromptKey(key) {
 }
 
 /** 저장된 제외 ID가 런타임 프롬프트 키에 해당하는지 (정확히 일치만 허용) */
+/**
+ * extensionPrompts 를 거치지 않고 CHAT_COMPLETION_PROMPT_READY 에서 직접 프롬프트를 끼워 넣는 확장 중
+ * promptInjection.enabled 대신 자체 켜기/끄기 값을 쓰는 확장. 대필하는 동안 그 값을 잠깐 끈다.
+ * key: extension_settings 이름, path: 끌 값의 경로
+ */
+const EVENT_INJECTORS = {
+    // 전개지시M: extensionEnabled 가 꺼져 있으면 주입·월드인포 검사용 프롬프트를 모두 건너뛴다
+    'Direction-Manager-DB': { path: ['extensionEnabled'] },
+};
+
+/** 제외 대상 확장의 이벤트 주입 스위치 { obj, prop } 목록 */
+function getInjectionSwitches(name) {
+    const conf = extension_settings?.[name];
+    if (!conf || typeof conf !== 'object') return [];
+    const switches = [];
+    if (conf.promptInjection && typeof conf.promptInjection === 'object' && conf.promptInjection.enabled !== undefined) {
+        switches.push({ obj: conf.promptInjection, prop: 'enabled' });
+    }
+    const injector = EVENT_INJECTORS[name];
+    if (injector) {
+        const path = injector.path;
+        let obj = conf;
+        for (const part of path.slice(0, -1)) obj = obj?.[part];
+        const prop = path[path.length - 1];
+        if (obj && typeof obj === 'object' && typeof obj[prop] === 'boolean') switches.push({ obj, prop });
+    }
+    return switches;
+}
+
 function promptIdMatchesKey(id, key) {
     if (id === key) return true;
     if (id === 'DEPTH_PROMPT') return /^DEPTH_PROMPT_\d+$/.test(key);
+    // 이벤트 주입 확장이 따로 등록하는 보조 프롬프트 (예: Direction-Manager-DB-wi-scan)
+    if (EVENT_INJECTORS[id] && key.startsWith(`${id}-`)) return true;
     return false;
 }
 
@@ -203,17 +234,21 @@ function collectPromptCandidates() {
     for (const b of BUILTIN_PROMPTS) {
         add(b.id, runtimeKeys.some(k => promptIdMatchesKey(b.id, k) && prompts[k]?.value));
     }
+    const injectorIds = Object.keys(EVENT_INJECTORS).filter(name => extension_settings?.[name]);
     for (const key of runtimeKeys) {
         if (BUILTIN_PROMPTS.some(b => promptIdMatchesKey(b.id, key))) continue;
+        // 보조 프롬프트는 확장 항목 하나로 묶는다
+        if (injectorIds.some(id => promptIdMatchesKey(id, key))) continue;
         add(key, true);
     }
-    // 이벤트로 직접 프롬프트를 끼워넣는 확장 (AutoPic 등: promptInjection 설정 보유)
+    // 이벤트로 직접 프롬프트를 끼워넣는 확장 (AutoPic 등: promptInjection 설정 보유, 전개지시M 등: EVENT_INJECTORS)
     for (const [name, conf] of Object.entries(extension_settings)) {
         if (name === MODULE_NAME) continue;
         if (conf && typeof conf === 'object' && conf.promptInjection && typeof conf.promptInjection === 'object') {
             add(name, true);
         }
     }
+    for (const name of injectorIds) add(name, true);
     for (const id of s.excludedExtensions || []) add(String(id), false);
 
     return Array.from(items.values());
@@ -640,7 +675,8 @@ async function doGhostwrite() {
     let wiFilterState = null;
     let prefillHandler = null;
     let restorePrompts = null;
-    const savedInjectionFlags = new Map(); // extensionName → original enabled value
+    /** @type {{obj: object, prop: string, value: unknown}[]} 잠깐 끈 이벤트 주입 스위치와 원래 값 */
+    const savedInjectionFlags = [];
 
     try {
         const ctx = getContext();
@@ -662,16 +698,15 @@ async function doGhostwrite() {
         restorePrompts = hideExtensionPrompts(getExcludedPromptKeys(settings, ctx));
 
         // ── Layer 2: Temporarily suppress event-based prompt injection ──
-        // Some extensions (st-image-auto-generation, AutoPic, etc.) inject
-        // prompts by directly modifying eventData.chat in the
-        // CHAT_COMPLETION_PROMPT_READY event, bypassing the extensionPrompts
-        // cache entirely. They all check promptInjection.enabled before
-        // injecting, so we temporarily set it to false for excluded extensions.
+        // Some extensions (AutoPic, Direction-Manager-DB, etc.) inject prompts by
+        // directly modifying eventData.chat in CHAT_COMPLETION_PROMPT_READY,
+        // bypassing the extensionPrompts cache entirely. They check their own
+        // on/off flag before injecting, so we temporarily turn it off.
         for (const name of (settings.excludedExtensions || [])) {
-            const extConf = extension_settings[name];
-            if (!extConf?.promptInjection || extConf.promptInjection.enabled === undefined) continue;
-            savedInjectionFlags.set(name, extConf.promptInjection.enabled);
-            extConf.promptInjection.enabled = false;
+            for (const sw of getInjectionSwitches(name)) {
+                savedInjectionFlags.push({ ...sw, value: sw.obj[sw.prop] });
+                sw.obj[sw.prop] = false;
+            }
         }
 
         // ── Connection profile swap ──
@@ -702,13 +737,11 @@ async function doGhostwrite() {
         if (restorePrompts) restorePrompts();
 
         // ── Restore event-based injection flags ──
-        for (const [name, originalEnabled] of savedInjectionFlags) {
+        for (const { obj, prop, value } of savedInjectionFlags) {
             try {
-                if (extension_settings[name]?.promptInjection) {
-                    extension_settings[name].promptInjection.enabled = originalEnabled;
-                }
+                obj[prop] = value;
             } catch (e) {
-                console.warn(`[ST-ghostwrite] Injection flag restore failed for ${name}`, e);
+                console.warn('[ST-ghostwrite] Injection flag restore failed', e);
             }
         }
 
