@@ -6,6 +6,6 @@
     "js": "index.js",
     "css": "style.css",
     "author": "saving3899",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "description": "대필 입력 및 실행 확장 프로그램"
 }
