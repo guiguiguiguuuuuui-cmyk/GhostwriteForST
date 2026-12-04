@@ -138,14 +138,37 @@ function isHiddenPromptKey(key) {
 
 /** 저장된 제외 ID가 런타임 프롬프트 키에 해당하는지 (정확히 일치만 허용) */
 /**
- * extensionPrompts 를 거치지 않고 CHAT_COMPLETION_PROMPT_READY 에서 직접 프롬프트를 끼워 넣는 확장 중
- * promptInjection.enabled 대신 자체 켜기/끄기 값을 쓰는 확장. 대필하는 동안 그 값을 잠깐 끈다.
- * key: extension_settings 이름, path: 끌 값의 경로
+ * 프롬프트를 넣는 방식이 특이해서 따로 다루는 확장. 키는 extension_settings 이름.
+ * - label: 목록에 보일 이름
+ * - keys: 이 확장이 extensionPrompts 에 쓰는 키인지 (목록에서 하나로 묶고 함께 가린다)
+ * - switches: CHAT_COMPLETION_PROMPT_READY 에서 직접 끼워 넣는 확장이 확인하는 값. 대필하는 동안만 false 로 둔다.
+ *   확장 전체를 끄는 값은 피한다(꺼지고 켜질 때 알림을 띄우는 확장이 있다).
  */
-const EVENT_INJECTORS = {
-    // 전개지시M: extensionEnabled 가 꺼져 있으면 주입·월드인포 검사용 프롬프트를 모두 건너뛴다
-    'Direction-Manager-DB': { path: ['extensionEnabled'] },
+const PROMPT_OWNERS = {
+    // 전개지시M: extensionEnabled 가 꺼져 있으면 주입·월드인포 검사용 프롬프트를 모두 건너뛴다. 꺼질 때 알림 없음.
+    'Direction-Manager-DB': {
+        label: '🪄전개지시M',
+        keys: k => k.startsWith('Direction-Manager-DB-'),
+        switches: [['extensionEnabled']],
+    },
+    // 레모나 도우미: 캐해(insight) 블록·사고 지침 줄, MVU 규칙·출력 형식, 반복 끊기 메모.
+    // enabled 를 끄면 "껐어요" 알림이 뜨므로 기능별 스위치만 끈다.
+    'lemona_companion': {
+        label: '🍋 레모나 도우미',
+        keys: k => k.startsWith('lemona_'),
+        switches: [['insight_enabled'], ['mvu_enabled'], ['repeat_enabled']],
+    },
+    // 캐릭터 에셋: 이미지 출력 지침 (setExtensionPrompt)
+    'character-assets': {
+        label: '캐릭터 에셋',
+        keys: k => k === 'character_assets_image_prompt',
+    },
 };
+
+/** 설치되어 있는(설정이 있는) PROMPT_OWNERS 이름 */
+function installedPromptOwners() {
+    return Object.keys(PROMPT_OWNERS).filter(name => extension_settings?.[name] && typeof extension_settings[name] === 'object');
+}
 
 /** 제외 대상 확장의 이벤트 주입 스위치 { obj, prop } 목록 */
 function getInjectionSwitches(name) {
@@ -155,9 +178,7 @@ function getInjectionSwitches(name) {
     if (conf.promptInjection && typeof conf.promptInjection === 'object' && conf.promptInjection.enabled !== undefined) {
         switches.push({ obj: conf.promptInjection, prop: 'enabled' });
     }
-    const injector = EVENT_INJECTORS[name];
-    if (injector) {
-        const path = injector.path;
+    for (const path of PROMPT_OWNERS[name]?.switches || []) {
         let obj = conf;
         for (const part of path.slice(0, -1)) obj = obj?.[part];
         const prop = path[path.length - 1];
@@ -169,8 +190,8 @@ function getInjectionSwitches(name) {
 function promptIdMatchesKey(id, key) {
     if (id === key) return true;
     if (id === 'DEPTH_PROMPT') return /^DEPTH_PROMPT_\d+$/.test(key);
-    // 이벤트 주입 확장이 따로 등록하는 보조 프롬프트 (예: Direction-Manager-DB-wi-scan)
-    if (EVENT_INJECTORS[id] && key.startsWith(`${id}-`)) return true;
+    // 특이한 확장이 쓰는 프롬프트 키 (예: Direction-Manager-DB-wi-scan, lemona_insight)
+    if (PROMPT_OWNERS[id]?.keys?.(key)) return true;
     return false;
 }
 
@@ -179,6 +200,7 @@ function classifyPromptId(id) {
     if (builtin) return { kind: 'builtin', label: builtin.label };
     if (OPTIONAL_BUILTINS[id]) return { kind: 'builtin', label: OPTIONAL_BUILTINS[id] };
     if (id.startsWith(SCRIPT_INJECT_PREFIX)) return { kind: 'inject', label: id.slice(SCRIPT_INJECT_PREFIX.length) };
+    if (PROMPT_OWNERS[id]) return { kind: 'extension', label: PROMPT_OWNERS[id].label };
     return { kind: 'extension', label: extensionDisplayNames.get(normalizeId(id)) || id };
 }
 
@@ -234,14 +256,14 @@ function collectPromptCandidates() {
     for (const b of BUILTIN_PROMPTS) {
         add(b.id, runtimeKeys.some(k => promptIdMatchesKey(b.id, k) && prompts[k]?.value));
     }
-    const injectorIds = Object.keys(EVENT_INJECTORS).filter(name => extension_settings?.[name]);
+    const injectorIds = installedPromptOwners();
     for (const key of runtimeKeys) {
         if (BUILTIN_PROMPTS.some(b => promptIdMatchesKey(b.id, key))) continue;
         // 보조 프롬프트는 확장 항목 하나로 묶는다
         if (injectorIds.some(id => promptIdMatchesKey(id, key))) continue;
         add(key, true);
     }
-    // 이벤트로 직접 프롬프트를 끼워넣는 확장 (AutoPic 등: promptInjection 설정 보유, 전개지시M 등: EVENT_INJECTORS)
+    // 이벤트로 직접 프롬프트를 끼워넣는 확장 (AutoPic 등: promptInjection 설정 보유, 전개지시M 등: PROMPT_OWNERS)
     for (const [name, conf] of Object.entries(extension_settings)) {
         if (name === MODULE_NAME) continue;
         if (conf && typeof conf === 'object' && conf.promptInjection && typeof conf.promptInjection === 'object') {
@@ -380,14 +402,14 @@ function setWIEntryExcluded(book, uid, excluded) {
 }
 
 /** 구버전 설정 자동 정리 (한 번만 실행) */
-/** 예전에 보조 프롬프트(예: Direction-Manager-DB-wi-scan)를 따로 골라 둔 것을 확장 항목으로 바꾼다 */
+/** 예전에 확장의 개별 프롬프트 키(예: Direction-Manager-DB-wi-scan, lemona_insight)를 골라 둔 것을 확장 항목으로 바꾼다 */
 function mergeInjectorSubKeys(s) {
     const list = Array.isArray(s.excludedExtensions) ? s.excludedExtensions : [];
     let changed = false;
     const merged = [];
     for (const raw of list) {
         const id = String(raw);
-        const owner = Object.keys(EVENT_INJECTORS).find(name => id !== name && promptIdMatchesKey(name, id));
+        const owner = Object.keys(PROMPT_OWNERS).find(name => id !== name && promptIdMatchesKey(name, id));
         const next = owner || id;
         if (next !== id) changed = true;
         if (merged.includes(next)) { changed = true; continue; }
