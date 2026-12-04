@@ -380,8 +380,28 @@ function setWIEntryExcluded(book, uid, excluded) {
 }
 
 /** 구버전 설정 자동 정리 (한 번만 실행) */
+/** 예전에 보조 프롬프트(예: Direction-Manager-DB-wi-scan)를 따로 골라 둔 것을 확장 항목으로 바꾼다 */
+function mergeInjectorSubKeys(s) {
+    const list = Array.isArray(s.excludedExtensions) ? s.excludedExtensions : [];
+    let changed = false;
+    const merged = [];
+    for (const raw of list) {
+        const id = String(raw);
+        const owner = Object.keys(EVENT_INJECTORS).find(name => id !== name && promptIdMatchesKey(name, id));
+        const next = owner || id;
+        if (next !== id) changed = true;
+        if (merged.includes(next)) { changed = true; continue; }
+        merged.push(next);
+    }
+    if (changed) {
+        s.excludedExtensions = merged;
+        saveSettings();
+    }
+}
+
 function migrateSettings() {
     const s = getSettings();
+    mergeInjectorSubKeys(s);
     const version = s.exclusionVersion || 0;
     if (version >= 4) return;
     if (version < 3) migrateExclusions(s);
