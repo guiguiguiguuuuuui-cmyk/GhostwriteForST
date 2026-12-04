@@ -158,6 +158,11 @@ const PROMPT_OWNERS = {
         keys: k => k.startsWith('lemona_'),
         switches: [['insight_enabled'], ['mvu_enabled'], ['repeat_enabled']],
     },
+    // 코끼리를 생각하지마: 핵심 기억·현재 상태·관련 옛 기억 (long_memory_main/anchor/recall)
+    'long_memory': {
+        label: '🐘 코끼리를 생각하지마',
+        keys: k => k.startsWith('long_memory_'),
+    },
     // 캐릭터 에셋: 이미지 출력 지침 (setExtensionPrompt)
     'character-assets': {
         label: '캐릭터 에셋',
