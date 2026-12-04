@@ -148,8 +148,24 @@ const PROMPT_OWNERS = {
     // 전개지시M: extensionEnabled 가 꺼져 있으면 주입·월드인포 검사용 프롬프트를 모두 건너뛴다. 꺼질 때 알림 없음.
     'Direction-Manager-DB': {
         label: '🪄전개지시M',
-        keys: k => k.startsWith('Direction-Manager-DB-'),
+        keys: k => k.startsWith('Direction-Manager-DB-') || k.startsWith('Direction-Manager-DB::'),
         switches: [['extensionEnabled']],
+        // 칸마다 따로 끼워 넣고, 지시문 틀(directionPrompt)이 빈 칸은 건너뛴다.
+        // '::' 가 들어간 ID 는 실제 프롬프트 키가 아니라 칸을 가리키는 가상 ID.
+        subs: {
+            'Direction-Manager-DB::global': '📜 규칙',
+            'Direction-Manager-DB::au': '🌐 AU',
+            'Direction-Manager-DB::char': '🎭 캐릭터',
+            'Direction-Manager-DB::plotMain': '📖 큰 줄거리',
+            'Direction-Manager-DB::plotNext': '🎬 작은 줄거리',
+            'Direction-Manager-DB::chat': '🗨️ 채팅',
+            'Direction-Manager-DB-wi-scan': '월드인포 검사용',
+        },
+        subSwitches: Object.fromEntries(['global', 'au', 'char', 'plotMain', 'plotNext', 'chat']
+            .map(scope => [`Direction-Manager-DB::${scope}`, [{ path: ['directionPrompt', scope], off: '' }]])),
+        // 예전에는 이 키만 목록에 보여서 확장 전체를 빼려고 고른 것이므로 확장 항목으로 바꾼다
+        legacyWhole: ['Direction-Manager-DB-wi-scan'],
+        note: '칸을 고르면 그 칸의 전개 지시만 빠집니다. 월드인포 검사용은 키워드로 월드인포를 켜는 데만 쓰이는 사본입니다.',
     },
     // 레모나 도우미: 캐해(insight) 블록·사고 지침 줄, MVU 규칙·출력 형식, 반복 끊기 메모.
     // enabled 를 끄면 "껐어요" 알림이 뜨므로 기능별 스위치만 끈다.
@@ -193,20 +209,92 @@ function installedPromptOwners() {
 }
 
 /** 제외 대상 확장의 이벤트 주입 스위치 { obj, prop } 목록 */
-function getInjectionSwitches(name) {
-    const conf = extension_settings?.[name];
-    if (!conf || typeof conf !== 'object') return [];
+/**
+ * 제외 항목(확장 이름 또는 세부 항목 ID)을 대필하는 동안 끄기 위해 바꿀 값 목록.
+ * @returns {{obj: object, prop: string, off: unknown}[]}
+ */
+function getInjectionSwitches(id) {
     const switches = [];
-    if (conf.promptInjection && typeof conf.promptInjection === 'object' && conf.promptInjection.enabled !== undefined) {
-        switches.push({ obj: conf.promptInjection, prop: 'enabled' });
-    }
-    for (const path of PROMPT_OWNERS[name]?.switches || []) {
+    const resolve = (conf, spec) => {
+        const { path, off = false } = Array.isArray(spec) ? { path: spec } : spec;
         let obj = conf;
         for (const part of path.slice(0, -1)) obj = obj?.[part];
         const prop = path[path.length - 1];
-        if (obj && typeof obj === 'object' && typeof obj[prop] === 'boolean') switches.push({ obj, prop });
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+        // 켜기/끄기 값은 boolean 일 때만 건드린다
+        if (off === false && typeof obj[prop] !== 'boolean') return;
+        switches.push({ obj, prop, off });
+    };
+
+    const owner = promptOwnerOfKey(id);
+    if (owner) {
+        const conf = extension_settings?.[owner];
+        if (conf && typeof conf === 'object') for (const spec of PROMPT_OWNERS[owner].subSwitches?.[id] || []) resolve(conf, spec);
+        return switches;
     }
+
+    const conf = extension_settings?.[id];
+    if (!conf || typeof conf !== 'object') return switches;
+    if (conf.promptInjection && typeof conf.promptInjection === 'object' && conf.promptInjection.enabled !== undefined) {
+        switches.push({ obj: conf.promptInjection, prop: 'enabled', off: false });
+    }
+    for (const spec of PROMPT_OWNERS[id]?.switches || []) resolve(conf, spec);
     return switches;
+}
+
+/**
+ * 값을 잠깐 바꾸고 복원 함수를 돌려준다.
+ * 바꾼 동안 다른 곳에서 설정을 저장해도(JSON.stringify) 원래 값이 저장되도록 toJSON 을 잠깐 달아 둔다.
+ * 그래서 대필 중에 브라우저가 닫혀도 바꾼 값(빈 지시문 틀 등)이 남지 않는다.
+ * @param {{obj: object, prop: string, off: unknown}[]} switches
+ * @returns {() => void}
+ */
+function applyInjectionSwitches(switches) {
+    /** @type {Map<object, Map<string, {had: boolean, value: unknown}>>} */
+    const saved = new Map();
+    for (const { obj, prop, off } of switches) {
+        let props = saved.get(obj);
+        if (!props) saved.set(obj, props = new Map());
+        if (!props.has(prop)) props.set(prop, { had: Object.prototype.hasOwnProperty.call(obj, prop), value: obj[prop] });
+        obj[prop] = off;
+    }
+
+    const guarded = [];
+    for (const [obj, props] of saved) {
+        if (Object.prototype.hasOwnProperty.call(obj, 'toJSON')) continue;
+        try {
+            Object.defineProperty(obj, 'toJSON', {
+                configurable: true,
+                enumerable: false,
+                writable: true,
+                value() {
+                    const copy = { ...this };
+                    for (const [prop, { had, value }] of props) {
+                        if (had) copy[prop] = value;
+                        else delete copy[prop];
+                    }
+                    return copy;
+                },
+            });
+            guarded.push(obj);
+        } catch (_) { /* 고정된 객체 등 */ }
+    }
+
+    return () => {
+        for (const obj of guarded) {
+            try { delete obj.toJSON; } catch (_) { /* ignore */ }
+        }
+        for (const [obj, props] of saved) {
+            for (const [prop, { had, value }] of props) {
+                try {
+                    if (had) obj[prop] = value;
+                    else delete obj[prop];
+                } catch (e) {
+                    console.warn('[ST-ghostwrite] Injection switch restore failed', e);
+                }
+            }
+        }
+    };
 }
 
 function promptIdMatchesKey(id, key) {
@@ -329,7 +417,8 @@ function getExcludedPromptKeys(settings, ctx) {
     for (const key of Object.keys(ctx?.extensionPrompts || {})) {
         if (selected.some(id => promptIdMatchesKey(id, key))) keys.add(key);
     }
-    for (const id of selected) keys.add(id);
+    // '::' 가 들어간 가상 ID(칸 단위 제외)는 프롬프트 키가 아니다
+    for (const id of selected) if (!id.includes('::')) keys.add(id);
     return Array.from(keys);
 }
 
@@ -459,7 +548,9 @@ function mergeInjectorSubKeys(s) {
     for (const id of list) {
         const owner = promptOwnerOfKey(id);
         const subs = owner ? Object.keys(PROMPT_OWNERS[owner].subs || {}) : [];
-        const mergeAll = owner && (!subs.length || subs.every(k => list.includes(k)));
+        const conf = owner ? PROMPT_OWNERS[owner] : null;
+        const mergeAll = owner && (!subs.length || conf.legacyWhole?.includes(id)
+            || subs.filter(k => !k.includes('::')).every(k => list.includes(k)));
         const next = mergeAll ? owner : id;
         if (!result.includes(next)) result.push(next);
     }
@@ -765,8 +856,8 @@ async function doGhostwrite() {
     let wiFilterState = null;
     let prefillHandler = null;
     let restorePrompts = null;
-    /** @type {{obj: object, prop: string, value: unknown}[]} 잠깐 끈 이벤트 주입 스위치와 원래 값 */
-    const savedInjectionFlags = [];
+    /** 잠깐 끈 이벤트 주입 스위치 복원 */
+    let restoreSwitches = null;
 
     try {
         const ctx = getContext();
@@ -792,12 +883,8 @@ async function doGhostwrite() {
         // directly modifying eventData.chat in CHAT_COMPLETION_PROMPT_READY,
         // bypassing the extensionPrompts cache entirely. They check their own
         // on/off flag before injecting, so we temporarily turn it off.
-        for (const name of (settings.excludedExtensions || [])) {
-            for (const sw of getInjectionSwitches(name)) {
-                savedInjectionFlags.push({ ...sw, value: sw.obj[sw.prop] });
-                sw.obj[sw.prop] = false;
-            }
-        }
+        restoreSwitches = applyInjectionSwitches(
+            (settings.excludedExtensions || []).flatMap(id => getInjectionSwitches(String(id))));
 
         // ── Connection profile swap ──
         if (!settings.useMainApi) {
@@ -827,13 +914,7 @@ async function doGhostwrite() {
         if (restorePrompts) restorePrompts();
 
         // ── Restore event-based injection flags ──
-        for (const { obj, prop, value } of savedInjectionFlags) {
-            try {
-                obj[prop] = value;
-            } catch (e) {
-                console.warn('[ST-ghostwrite] Injection flag restore failed', e);
-            }
-        }
+        if (restoreSwitches) restoreSwitches();
 
         if (wiFilterState) wiFilterState.active = false;
         if (wiLoadFilterHandler) {
