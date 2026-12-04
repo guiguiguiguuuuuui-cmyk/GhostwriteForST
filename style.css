@@ -706,6 +706,31 @@
     opacity: 0.55;
 }
 
+/* 확장 아래 세부 항목 */
+.gw-settings .gw-subrows {
+    margin: 0 0 4px 20px;
+    padding-left: 6px;
+    border-left: 1px solid color-mix(in srgb, var(--gw-border) 70%, transparent);
+}
+
+.gw-settings .gw-subrow {
+    padding-top: 2px;
+    padding-bottom: 2px;
+}
+
+.gw-settings .gw-subrow.gw-locked {
+    cursor: default;
+}
+
+.gw-settings .gw-subrow.gw-locked .gw-row-label {
+    text-decoration: none;
+    opacity: 0.5;
+}
+
+.gw-settings .gw-subnote {
+    margin: 2px 4px 4px;
+}
+
 /* ── World info ───────────────────────────────────── */
 .gw-settings .gw-wi-tools {
     display: flex;

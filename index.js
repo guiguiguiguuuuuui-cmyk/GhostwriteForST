@@ -157,11 +157,23 @@ const PROMPT_OWNERS = {
         label: '🍋 레모나 도우미',
         keys: k => k.startsWith('lemona_'),
         switches: [['insight_enabled'], ['mvu_enabled'], ['repeat_enabled']],
+        subs: {
+            lemona_insight: '캐해',
+            lemona_mvu_rules: 'MVU 규칙',
+            lemona_mvu_format: 'MVU 출력 형식',
+            lemona_breaker: '반복 끊기',
+        },
+        note: '세부 항목은 그 프롬프트만 빠집니다. 레모나 프리셋에 직접 끼워 넣는 캐해 블록과 MVU 줄은 전체를 체크해야 빠집니다.',
     },
     // 코끼리를 생각하지마: 핵심 기억·현재 상태·관련 옛 기억 (long_memory_main/anchor/recall)
     'long_memory': {
         label: '🐘 코끼리를 생각하지마',
         keys: k => k.startsWith('long_memory_'),
+        subs: {
+            long_memory_main: '핵심 기억',
+            long_memory_anchor: '현재 상태',
+            long_memory_recall: '관련 옛 기억',
+        },
     },
     // 캐릭터 에셋: 이미지 출력 지침 (setExtensionPrompt)
     'character-assets': {
@@ -169,6 +181,11 @@ const PROMPT_OWNERS = {
         keys: k => k === 'character_assets_image_prompt',
     },
 };
+
+/** 이 키를 쓰는 PROMPT_OWNERS 이름 (확장 이름 자체는 제외) */
+function promptOwnerOfKey(key) {
+    return Object.keys(PROMPT_OWNERS).find(name => key !== name && PROMPT_OWNERS[name].keys?.(key)) || null;
+}
 
 /** 설치되어 있는(설정이 있는) PROMPT_OWNERS 이름 */
 function installedPromptOwners() {
@@ -276,7 +293,31 @@ function collectPromptCandidates() {
         }
     }
     for (const name of injectorIds) add(name, true);
-    for (const id of s.excludedExtensions || []) add(String(id), false);
+    for (const raw of s.excludedExtensions || []) {
+        const id = String(raw);
+        const owner = promptOwnerOfKey(id);
+        // 세부 항목은 확장 항목 아래에 붙인다
+        add(owner || id, false);
+    }
+
+    // 세부 항목: 알려진 키 + 지금 있는 키 + 골라 둔 키
+    for (const item of items.values()) {
+        const conf = PROMPT_OWNERS[item.id];
+        if (!conf) continue;
+        const subs = new Map();
+        for (const [key, label] of Object.entries(conf.subs || {})) subs.set(key, { id: key, label, detected: false });
+        for (const key of runtimeKeys) {
+            if (promptOwnerOfKey(key) !== item.id) continue;
+            const sub = subs.get(key) || { id: key, label: key, detected: false };
+            sub.detected = true;
+            subs.set(key, sub);
+        }
+        for (const raw of s.excludedExtensions || []) {
+            const id = String(raw);
+            if (promptOwnerOfKey(id) === item.id && !subs.has(id)) subs.set(id, { id, label: id, detected: false });
+        }
+        if (subs.size >= 2) item.subs = Array.from(subs.values());
+    }
 
     return Array.from(items.values());
 }
@@ -406,26 +447,28 @@ function setWIEntryExcluded(book, uid, excluded) {
     saveSettings();
 }
 
-/** 구버전 설정 자동 정리 (한 번만 실행) */
-/** 예전에 확장의 개별 프롬프트 키(예: Direction-Manager-DB-wi-scan, lemona_insight)를 골라 둔 것을 확장 항목으로 바꾼다 */
+/**
+ * 예전에 확장의 개별 프롬프트 키를 골라 둔 설정 정리 (한 번만 실행).
+ * - 세부 항목이 없는 확장(예: Direction-Manager-DB-wi-scan): 확장 항목으로 바꾼다.
+ * - 세부 항목이 있는 확장: 알려진 키를 전부 골라 뒀을 때만 확장 항목으로 합치고, 일부만 골랐으면 그대로 둔다.
+ */
 function mergeInjectorSubKeys(s) {
-    const list = Array.isArray(s.excludedExtensions) ? s.excludedExtensions : [];
-    let changed = false;
-    const merged = [];
-    for (const raw of list) {
-        const id = String(raw);
-        const owner = Object.keys(PROMPT_OWNERS).find(name => id !== name && promptIdMatchesKey(name, id));
-        const next = owner || id;
-        if (next !== id) changed = true;
-        if (merged.includes(next)) { changed = true; continue; }
-        merged.push(next);
+    if ((s.promptOwnerMerge || 0) >= 1) return;
+    const list = (Array.isArray(s.excludedExtensions) ? s.excludedExtensions : []).map(String);
+    const result = [];
+    for (const id of list) {
+        const owner = promptOwnerOfKey(id);
+        const subs = owner ? Object.keys(PROMPT_OWNERS[owner].subs || {}) : [];
+        const mergeAll = owner && (!subs.length || subs.every(k => list.includes(k)));
+        const next = mergeAll ? owner : id;
+        if (!result.includes(next)) result.push(next);
     }
-    if (changed) {
-        s.excludedExtensions = merged;
-        saveSettings();
-    }
+    s.excludedExtensions = result;
+    s.promptOwnerMerge = 1;
+    saveSettings();
 }
 
+/** 구버전 설정 자동 정리 (한 번만 실행) */
 function migrateSettings() {
     const s = getSettings();
     mergeInjectorSubKeys(s);
@@ -1532,17 +1575,35 @@ async function populateExcludedExtensionsList() {
         html += `<div class="gw-group-title">${escapeHtml(group.title)}</div>`;
         for (const item of items) {
             const checked = excluded.includes(item.id);
-            const showId = item.label !== item.id && item.kind !== 'builtin';
+            const showId = item.label !== item.id && item.kind !== 'builtin' && !PROMPT_OWNERS[item.id];
+            const subChecked = item.subs ? item.subs.filter(sub => excluded.includes(sub.id)).length : 0;
             html += `
                 <label class="gw-row${checked ? ' gw-excluded' : ''}${item.detected ? '' : ' gw-undetected'}" title="${escapeAttr(item.id)}">
-                    <input type="checkbox" data-ext="${escapeAttr(item.id)}" ${checked ? 'checked' : ''} />
+                    <input type="checkbox" data-ext="${escapeAttr(item.id)}" ${checked ? 'checked' : ''}${!checked && subChecked ? ' data-partial="1"' : ''} />
                     <span class="gw-row-label">${escapeHtml(item.label)}</span>
                     ${showId ? `<span class="gw-row-sub">${escapeHtml(item.id)}</span>` : ''}
+                    ${!checked && subChecked ? `<span class="gw-row-sub">${subChecked}/${item.subs.length}</span>` : ''}
                     ${item.detected ? '' : '<span class="gw-row-sub">감지 안 됨</span>'}
                 </label>`;
+            if (!item.subs) continue;
+            html += '<div class="gw-subrows">';
+            for (const sub of item.subs) {
+                const own = excluded.includes(sub.id);
+                // 전체를 체크하면 세부 항목은 모두 빠지므로 체크된 채로 잠근다
+                html += `
+                    <label class="gw-row gw-subrow${checked || own ? ' gw-excluded' : ''}${checked ? ' gw-locked' : ''}" title="${escapeAttr(sub.id)}">
+                        <input type="checkbox" data-ext="${escapeAttr(sub.id)}" ${checked || own ? 'checked' : ''} ${checked ? 'disabled' : ''} />
+                        <span class="gw-row-label">${escapeHtml(sub.label)}</span>
+                        ${sub.label !== sub.id ? `<span class="gw-row-sub">${escapeHtml(sub.id)}</span>` : ''}
+                    </label>`;
+            }
+            if (PROMPT_OWNERS[item.id]?.note) html += `<p class="gw-hint gw-subnote">${escapeHtml(PROMPT_OWNERS[item.id].note)}</p>`;
+            html += '</div>';
         }
     }
     container.innerHTML = html || '<div class="gw-empty">감지된 확장 프롬프트가 없습니다.</div>';
+    // 세부 항목 일부만 고른 확장은 반쯤 체크된 모양으로
+    for (const cb of container.querySelectorAll('input[data-partial]')) cb.indeterminate = true;
     updateSectionMeta();
 }
 
@@ -2001,7 +2062,9 @@ function bindSettingsEvents() {
         if (cb.checked) s.excludedExtensions.push(id);
         cb.closest('.gw-row')?.classList.toggle('gw-excluded', cb.checked);
         saveSettings();
-        updateSectionMeta(['prompts']);
+        // 확장 항목·세부 항목은 서로의 표시가 바뀌므로 목록을 다시 그린다
+        if (PROMPT_OWNERS[id] || promptOwnerOfKey(id)) populateExcludedExtensionsList();
+        else updateSectionMeta(['prompts']);
     });
 
     // ── World info ──
