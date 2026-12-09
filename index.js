@@ -817,6 +817,57 @@ function createPrefillHandler(settings, stateRef) {
     };
 }
 
+/** 마지막 대필 때 모델에 실제로 보낸 프롬프트 (메모리에만 보관) */
+let lastGhostwritePrompt = null;
+
+function messageText(content) {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) return content.map(part => (typeof part?.text === 'string' ? part.text : `[${part?.type || 'data'}]`)).join('\n');
+    return content == null ? '' : JSON.stringify(content);
+}
+
+/** 다른 확장이 모두 끼워 넣은 뒤의 최종 프롬프트를 기록한다 (이 핸들러는 생성 직전에 등록되어 맨 마지막에 돈다) */
+function createPromptCaptureHandlers(stateRef) {
+    return {
+        chat(eventData) {
+            if (!stateRef.active || !eventData || eventData.dryRun) return;
+            const messages = eventData.chat || eventData.messages;
+            if (!Array.isArray(messages)) return;
+            lastGhostwritePrompt = { at: Date.now(), messages: messages.map(m => ({ role: String(m?.role || ''), content: messageText(m?.content) })) };
+        },
+        text(data) {
+            if (!stateRef.active || !data || data.dryRun || typeof data.prompt !== 'string') return;
+            lastGhostwritePrompt = { at: Date.now(), text: data.prompt };
+        },
+    };
+}
+
+async function showLastGhostwritePrompt() {
+    const last = lastGhostwritePrompt;
+    if (!last) {
+        toastr.info('아직 대필한 기록이 없습니다. 대필을 한 번 실행한 뒤 다시 눌러 주세요.');
+        return;
+    }
+    const root = document.createElement('div');
+    root.className = 'gw-prompt-view';
+    const time = new Date(last.at).toLocaleTimeString();
+    let body = '';
+    if (last.messages) {
+        body = last.messages.map((m, i) => `
+            <div class="gw-pv-msg">
+                <div class="gw-pv-role">${i + 1}. ${escapeHtml(m.role)}</div>
+                <pre class="gw-pv-text">${escapeHtml(m.content)}</pre>
+            </div>`).join('');
+    } else {
+        body = `<pre class="gw-pv-text">${escapeHtml(last.text)}</pre>`;
+    }
+    root.innerHTML = `
+        <div class="gw-pv-head">${escapeHtml(time)} 대필 · ${last.messages ? `메시지 ${last.messages.length}개` : '텍스트 프롬프트'}</div>
+        <p class="gw-pv-hint">모델에 실제로 보낸 내용입니다. 다른 확장이 넣은 내용까지 모두 들어간 최종본입니다.</p>
+        ${body}`;
+    await callGenericPopup(root, POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true, okButton: '닫기' });
+}
+
 async function doGhostwrite() {
     if (isGenerating) return;
 
@@ -858,6 +909,7 @@ async function doGhostwrite() {
     let restorePrompts = null;
     /** 잠깐 끈 이벤트 주입 스위치 복원 */
     let restoreSwitches = null;
+    let captureHandlers = null;
 
     try {
         const ctx = getContext();
@@ -885,6 +937,11 @@ async function doGhostwrite() {
         // on/off flag before injecting, so we temporarily turn it off.
         restoreSwitches = applyInjectionSwitches(
             (settings.excludedExtensions || []).flatMap(id => getInjectionSwitches(String(id))));
+
+        // ── 최종 프롬프트 기록 (맨 마지막에 등록 → 다른 확장이 넣은 뒤의 내용) ──
+        captureHandlers = createPromptCaptureHandlers(wiFilterState);
+        eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, captureHandlers.chat);
+        if (event_types.GENERATE_AFTER_COMBINE_PROMPTS) eventSource.on(event_types.GENERATE_AFTER_COMBINE_PROMPTS, captureHandlers.text);
 
         // ── Connection profile swap ──
         if (!settings.useMainApi) {
@@ -915,6 +972,10 @@ async function doGhostwrite() {
 
         // ── Restore event-based injection flags ──
         if (restoreSwitches) restoreSwitches();
+        if (captureHandlers) {
+            eventSource.removeListener(event_types.CHAT_COMPLETION_PROMPT_READY, captureHandlers.chat);
+            if (event_types.GENERATE_AFTER_COMBINE_PROMPTS) eventSource.removeListener(event_types.GENERATE_AFTER_COMBINE_PROMPTS, captureHandlers.text);
+        }
 
         if (wiFilterState) wiFilterState.active = false;
         if (wiLoadFilterHandler) {
@@ -1335,6 +1396,10 @@ function createSettingsUI() {
                 <b id="gw_max_history_val">${s.maxHistory}</b>
             </div>
             <input type="range" id="gw_max_history" min="1" max="${MAX_HISTORY_LIMIT}" value="${s.maxHistory}" />
+        </div>
+        <div class="gw-inline">
+            <span class="gw-hint">제외가 제대로 됐는지, 어떤 지시가 들어갔는지 확인할 때</span>
+            <button type="button" id="gw_show_last_prompt" class="menu_button gw-link-btn">마지막 대필 프롬프트 보기</button>
         </div>`;
 
     const html = `
@@ -2178,6 +2243,8 @@ function bindSettingsEvents() {
         getSettings().playNotificationSound = this.checked;
         saveSettings();
     });
+
+    root.querySelector('#gw_show_last_prompt')?.addEventListener('click', () => showLastGhostwritePrompt());
 
     root.querySelector('#gw_close_on_send')?.addEventListener('change', function () {
         getSettings().closeOnSend = this.checked;
