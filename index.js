@@ -36,6 +36,11 @@ const defaultSettings = {
     templatePresets: { 'Default': DEFAULT_INSTRUCTION_TEMPLATE },
     // 지금 선택된 프리셋 이름 ('' = 사용자 지정)
     activeTemplatePreset: 'Default',
+    // 대필 언어: '' = 설정 안 함, 'ko' | 'en' | 'ja', 'custom' = 직접 입력
+    outputLanguage: '',
+    outputLanguageCustom: '',
+    // 결과가 비어 오면(검열 등) 자동으로 다시 요청하는 횟수
+    retryCount: 0,
     // History
     inputHistory: [],
     maxHistory: 30,
@@ -718,12 +723,37 @@ async function swapConnectionProfile(targetProfileId) {
 /** 중지 버튼을 눌렀는지 (복원이 끝날 때까지 isGenerating 은 유지) */
 let cancelRequested = false;
 
+const OUTPUT_LANGUAGES = {
+    ko: { label: '한국어', name: 'Korean' },
+    en: { label: 'English', name: 'English' },
+    ja: { label: '日本語', name: 'Japanese' },
+};
+const MAX_RETRY = 3;
+
+/** 지시문 끝에 덧붙일 언어 지시 ('' = 덧붙이지 않음) */
+function getLanguageLine(settings = getSettings()) {
+    let lang = '';
+    if (settings.outputLanguage === 'custom') lang = String(settings.outputLanguageCustom || '').trim();
+    else lang = OUTPUT_LANGUAGES[settings.outputLanguage]?.name || '';
+    if (!lang) return '';
+    return `Write this reply in ${lang}${/[.!?。]$/.test(lang) ? '' : '.'}`;
+}
+
+function getLanguageLabel(settings = getSettings()) {
+    if (settings.outputLanguage === 'custom') return String(settings.outputLanguageCustom || '').trim();
+    return OUTPUT_LANGUAGES[settings.outputLanguage]?.label || '';
+}
+
 function buildInstructionPrompt(userInput) {
-    const template = getSettings().instructionTemplate || DEFAULT_INSTRUCTION_TEMPLATE;
+    const settings = getSettings();
+    const template = settings.instructionTemplate || DEFAULT_INSTRUCTION_TEMPLATE;
     // [대필] 매크로가 없으면 지시문 끝에 붙인다
-    if (!template.includes('[대필]')) return `${template.trimEnd()}\n${userInput}`;
-    // 함수로 치환해야 입력에 들어 있는 $&, $1 같은 문자열이 특수 패턴으로 해석되지 않는다
-    return template.replace(/\[대필\]/g, () => userInput);
+    const prompt = template.includes('[대필]')
+        // 함수로 치환해야 입력에 들어 있는 $&, $1 같은 문자열이 특수 패턴으로 해석되지 않는다
+        ? template.replace(/\[대필\]/g, () => userInput)
+        : `${template.trimEnd()}\n${userInput}`;
+    const languageLine = getLanguageLine(settings);
+    return languageLine ? `${prompt.trimEnd()}\n${languageLine}` : prompt;
 }
 
 async function runImpersonate(userInput) {
@@ -953,7 +983,20 @@ async function doGhostwrite() {
             return;
         }
 
-        const result = await runImpersonate(userInput);
+        // 결과가 비어 오면(검열로 막힘 등) 설정한 횟수만큼 다시 요청한다
+        const tries = 1 + Math.min(Math.max(parseInt(settings.retryCount, 10) || 0, 0), MAX_RETRY);
+        let result = '';
+        for (let attempt = 1; attempt <= tries; attempt++) {
+            if (attempt > 1) toastr.info(`결과가 비어 있어 다시 요청합니다 (${attempt - 1}/${tries - 1})`);
+            try {
+                result = await runImpersonate(userInput);
+            } catch (err) {
+                if (cancelRequested || attempt === tries) throw err;
+                console.warn('[ST-ghostwrite] Attempt failed, retrying', err);
+                continue;
+            }
+            if (cancelRequested || String(result).trim()) break;
+        }
 
         if (cancelRequested) {
             toastr.info('대필을 중지했습니다.');
@@ -1312,6 +1355,14 @@ function createSettingsUI() {
                 </button>
             </div>
             <div id="gw_selected_profile_info" class="gw-hint"></div>
+        </div>
+        <div class="gw-field">
+            <div class="gw-field-row">
+                <span>빈 응답이면 다시 요청</span>
+                <b id="gw_retry_val">${retryLabel(s.retryCount)}</b>
+            </div>
+            <input type="range" id="gw_retry" min="0" max="${MAX_RETRY}" value="${Math.min(Math.max(parseInt(s.retryCount, 10) || 0, 0), MAX_RETRY)}" />
+            <div class="gw-hint">검열에 막히는 등으로 결과가 비어 오면 자동으로 다시 요청합니다.</div>
         </div>`;
 
     const templateBody = `
@@ -1329,7 +1380,17 @@ function createSettingsUI() {
             </div>
         </div>
         <textarea id="gw_instruction_template" class="text_pole gw-template" rows="6" spellcheck="false">${escapeHtml(s.instructionTemplate || DEFAULT_INSTRUCTION_TEMPLATE)}</textarea>
-        <div id="gw_tpl_status" class="gw-tpl-status"></div>`;
+        <div id="gw_tpl_status" class="gw-tpl-status"></div>
+        <div class="gw-field-row"><span>대필 언어</span></div>
+        <div class="gw-inline">
+            <select id="gw_output_language" class="text_pole">
+                <option value="" ${!s.outputLanguage ? 'selected' : ''}>설정 안 함</option>
+                ${Object.entries(OUTPUT_LANGUAGES).map(([v, l]) => `<option value="${v}" ${s.outputLanguage === v ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}
+                <option value="custom" ${s.outputLanguage === 'custom' ? 'selected' : ''}>직접 입력</option>
+            </select>
+        </div>
+        <input type="text" id="gw_output_language_custom" class="text_pole" placeholder="예: Korean, with dialogue in Japanese" value="${escapeAttr(s.outputLanguageCustom || '')}" ${s.outputLanguage === 'custom' ? '' : 'hidden'} />
+        <div id="gw_language_hint" class="gw-hint"></div>`;
 
     const prefillBody = `
         <label class="checkbox_label gw-check">
@@ -1458,18 +1519,21 @@ function updateSectionMeta(only) {
     const s = getSettings();
     const want = id => !only || only.includes(id);
 
+    const retry = parseInt(s.retryCount, 10) || 0;
+    const retryMeta = retry > 0 ? ` · 재요청 ${retry}회` : '';
     if (!want('model')) { /* skip */ } else if (s.useMainApi) {
-        setSectionMeta('model', '메인 API');
+        setSectionMeta('model', '메인 API' + retryMeta);
     } else {
         const profile = getConnectionProfiles().find(p => p.id === s.connectionProfile);
-        setSectionMeta('model', profile ? profile.name : '프로필 미선택', !profile);
+        setSectionMeta('model', (profile ? profile.name : '프로필 미선택') + retryMeta, !profile);
     }
 
     const active = s.activeTemplatePreset;
+    const langLabel = getLanguageLine(s) ? ` · ${getLanguageLabel(s)}` : '';
     if (!want('template')) { /* skip */ } else if (active && s.templatePresets?.[active] !== undefined) {
-        setSectionMeta('template', active + (isTemplateDirty() ? ' (수정됨)' : ''));
+        setSectionMeta('template', active + (isTemplateDirty() ? ' (수정됨)' : '') + langLabel);
     } else {
-        setSectionMeta('template', '사용자 지정');
+        setSectionMeta('template', '사용자 지정' + langLabel);
     }
 
     if (!want('prefill')) { /* skip */ } else if (s.prefillEnabled) {
@@ -1598,7 +1662,55 @@ async function promptNewPresetName(message, initial = '') {
     return clean;
 }
 
+function retryLabel(n) {
+    const v = parseInt(n, 10) || 0;
+    return v > 0 ? `${v}회` : '안 함';
+}
+
+function updateLanguageHint() {
+    const hint = document.querySelector('#gw_language_hint');
+    if (!hint) return;
+    const line = getLanguageLine();
+    hint.innerHTML = line
+        ? `지시문 끝에 <code>${escapeHtml(line)}</code> 한 줄을 덧붙입니다.`
+        : '지시문에 언어 지시를 덧붙이지 않습니다.';
+}
+
+function bindLanguageEvents() {
+    const sel = document.querySelector('#gw_output_language');
+    const custom = document.querySelector('#gw_output_language_custom');
+    sel?.addEventListener('change', () => {
+        const s = getSettings();
+        s.outputLanguage = sel.value;
+        if (custom) {
+            custom.hidden = sel.value !== 'custom';
+            if (!custom.hidden) custom.focus();
+        }
+        saveSettings();
+        updateLanguageHint();
+        updateSectionMeta(['template']);
+    });
+    custom?.addEventListener('input', () => {
+        getSettings().outputLanguageCustom = custom.value;
+        saveSettings();
+        updateLanguageHint();
+        updateSectionMeta(['template']);
+    });
+    updateLanguageHint();
+
+    const retry = document.querySelector('#gw_retry');
+    retry?.addEventListener('input', () => {
+        const s = getSettings();
+        s.retryCount = Math.min(Math.max(parseInt(retry.value, 10) || 0, 0), MAX_RETRY);
+        const val = document.querySelector('#gw_retry_val');
+        if (val) val.textContent = retryLabel(s.retryCount);
+        saveSettings();
+        updateSectionMeta(['model']);
+    });
+}
+
 function bindTemplateEvents() {
+    bindLanguageEvents();
     const sel = document.querySelector('#gw_template_preset_select');
     const te = document.querySelector('#gw_instruction_template');
 
