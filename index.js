@@ -36,9 +36,6 @@ const defaultSettings = {
     templatePresets: { 'Default': DEFAULT_INSTRUCTION_TEMPLATE },
     // 지금 선택된 프리셋 이름 ('' = 사용자 지정)
     activeTemplatePreset: 'Default',
-    // 대필 언어: '' = 설정 안 함, 'ko' | 'en' | 'ja', 'custom' = 직접 입력
-    outputLanguage: '',
-    outputLanguageCustom: '',
     // 결과가 비어 오면(검열 등) 자동으로 다시 요청하는 횟수
     retryCount: 0,
     // History
@@ -569,6 +566,12 @@ function mergeInjectorSubKeys(s) {
 /** 구버전 설정 자동 정리 (한 번만 실행) */
 function migrateSettings() {
     const s = getSettings();
+    // 잠깐 있었던 대필 언어 설정 정리
+    if ('outputLanguage' in s || 'outputLanguageCustom' in s) {
+        delete s.outputLanguage;
+        delete s.outputLanguageCustom;
+        saveSettings();
+    }
     mergeInjectorSubKeys(s);
     const version = s.exclusionVersion || 0;
     if (version >= 4) return;
@@ -725,37 +728,14 @@ async function swapConnectionProfile(targetProfileId) {
 /** 중지 버튼을 눌렀는지 (복원이 끝날 때까지 isGenerating 은 유지) */
 let cancelRequested = false;
 
-const OUTPUT_LANGUAGES = {
-    ko: { label: '한국어', name: 'Korean' },
-    en: { label: 'English', name: 'English' },
-    ja: { label: '日本語', name: 'Japanese' },
-};
 const MAX_RETRY = 3;
 
-/** 지시문 끝에 덧붙일 언어 지시 ('' = 덧붙이지 않음) */
-function getLanguageLine(settings = getSettings()) {
-    let lang = '';
-    if (settings.outputLanguage === 'custom') lang = String(settings.outputLanguageCustom || '').trim();
-    else lang = OUTPUT_LANGUAGES[settings.outputLanguage]?.name || '';
-    if (!lang) return '';
-    return `Write this reply in ${lang}${/[.!?。]$/.test(lang) ? '' : '.'}`;
-}
-
-function getLanguageLabel(settings = getSettings()) {
-    if (settings.outputLanguage === 'custom') return String(settings.outputLanguageCustom || '').trim();
-    return OUTPUT_LANGUAGES[settings.outputLanguage]?.label || '';
-}
-
 function buildInstructionPrompt(userInput) {
-    const settings = getSettings();
-    const template = settings.instructionTemplate || DEFAULT_INSTRUCTION_TEMPLATE;
+    const template = getSettings().instructionTemplate || DEFAULT_INSTRUCTION_TEMPLATE;
     // [대필] 매크로가 없으면 지시문 끝에 붙인다
-    const prompt = template.includes('[대필]')
-        // 함수로 치환해야 입력에 들어 있는 $&, $1 같은 문자열이 특수 패턴으로 해석되지 않는다
-        ? template.replace(/\[대필\]/g, () => userInput)
-        : `${template.trimEnd()}\n${userInput}`;
-    const languageLine = getLanguageLine(settings);
-    return languageLine ? `${prompt.trimEnd()}\n${languageLine}` : prompt;
+    if (!template.includes('[대필]')) return `${template.trimEnd()}\n${userInput}`;
+    // 함수로 치환해야 입력에 들어 있는 $&, $1 같은 문자열이 특수 패턴으로 해석되지 않는다
+    return template.replace(/\[대필\]/g, () => userInput);
 }
 
 async function runImpersonate(userInput) {
@@ -1484,17 +1464,7 @@ function createSettingsUI() {
             </div>
         </div>
         <textarea id="gw_instruction_template" class="text_pole gw-template" rows="6" spellcheck="false">${escapeHtml(s.instructionTemplate || DEFAULT_INSTRUCTION_TEMPLATE)}</textarea>
-        <div id="gw_tpl_status" class="gw-tpl-status"></div>
-        <div class="gw-field-row"><span>대필 언어</span></div>
-        <div class="gw-inline">
-            <select id="gw_output_language" class="text_pole">
-                <option value="" ${!s.outputLanguage ? 'selected' : ''}>설정 안 함</option>
-                ${Object.entries(OUTPUT_LANGUAGES).map(([v, l]) => `<option value="${v}" ${s.outputLanguage === v ? 'selected' : ''}>${escapeHtml(l.label)}</option>`).join('')}
-                <option value="custom" ${s.outputLanguage === 'custom' ? 'selected' : ''}>직접 입력</option>
-            </select>
-        </div>
-        <input type="text" id="gw_output_language_custom" class="text_pole" placeholder="예: Korean, with dialogue in Japanese" value="${escapeAttr(s.outputLanguageCustom || '')}" ${s.outputLanguage === 'custom' ? '' : 'hidden'} />
-        <div id="gw_language_hint" class="gw-hint"></div>`;
+        <div id="gw_tpl_status" class="gw-tpl-status"></div>`;
 
     const prefillBody = `
         <label class="checkbox_label gw-check">
@@ -1633,11 +1603,10 @@ function updateSectionMeta(only) {
     }
 
     const active = s.activeTemplatePreset;
-    const langLabel = getLanguageLine(s) ? ` · ${getLanguageLabel(s)}` : '';
     if (!want('template')) { /* skip */ } else if (active && s.templatePresets?.[active] !== undefined) {
-        setSectionMeta('template', active + (isTemplateDirty() ? ' (수정됨)' : '') + langLabel);
+        setSectionMeta('template', active + (isTemplateDirty() ? ' (수정됨)' : ''));
     } else {
-        setSectionMeta('template', '사용자 지정' + langLabel);
+        setSectionMeta('template', '사용자 지정');
     }
 
     if (!want('prefill')) { /* skip */ } else if (s.prefillEnabled) {
@@ -1771,37 +1740,7 @@ function retryLabel(n) {
     return v > 0 ? `${v}회` : '안 함';
 }
 
-function updateLanguageHint() {
-    const hint = document.querySelector('#gw_language_hint');
-    if (!hint) return;
-    const line = getLanguageLine();
-    hint.innerHTML = line
-        ? `지시문 끝에 <code>${escapeHtml(line)}</code> 한 줄을 덧붙입니다.`
-        : '지시문에 언어 지시를 덧붙이지 않습니다.';
-}
-
-function bindLanguageEvents() {
-    const sel = document.querySelector('#gw_output_language');
-    const custom = document.querySelector('#gw_output_language_custom');
-    sel?.addEventListener('change', () => {
-        const s = getSettings();
-        s.outputLanguage = sel.value;
-        if (custom) {
-            custom.hidden = sel.value !== 'custom';
-            if (!custom.hidden) custom.focus();
-        }
-        saveSettings();
-        updateLanguageHint();
-        updateSectionMeta(['template']);
-    });
-    custom?.addEventListener('input', () => {
-        getSettings().outputLanguageCustom = custom.value;
-        saveSettings();
-        updateLanguageHint();
-        updateSectionMeta(['template']);
-    });
-    updateLanguageHint();
-
+function bindRetryEvents() {
     const retry = document.querySelector('#gw_retry');
     retry?.addEventListener('input', () => {
         const s = getSettings();
@@ -1814,7 +1753,7 @@ function bindLanguageEvents() {
 }
 
 function bindTemplateEvents() {
-    bindLanguageEvents();
+    bindRetryEvents();
     const sel = document.querySelector('#gw_template_preset_select');
     const te = document.querySelector('#gw_instruction_template');
 
